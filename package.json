@@ -15,7 +15,7 @@
     "@swc/helpers": "^0.5.24"
   },
   "devDependencies": {
-    "@rollup/plugin-commonjs": "^29.0.3",
+    "@rollup/plugin-commonjs": "^29.1.0",
     "@rollup/plugin-node-resolve": "^16.0.3",
     "@rollup/plugin-url": "latest",
     "@swc/core": "^1.16.22",
