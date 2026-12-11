@@ -1,781 +1,427 @@
 import { findByProps, findByStoreName } from "@vendetta/metro";
-import { React, ReactNative } from "@vendetta/metro/common";
-import { after, before } from "@vendetta/patcher";
+import { clipboard, React, ReactNative, stylesheet } from "@vendetta/metro/common";
+import { before } from "@vendetta/patcher";
 import { storage } from "@vendetta/plugin";
 import { semanticColors } from "@vendetta/ui";
 import { showConfirmationAlert } from "@vendetta/ui/alerts";
 import { getAssetIDByName } from "@vendetta/ui/assets";
-import { Forms } from "@vendetta/ui/components";
+import { ErrorBoundary, Forms } from "@vendetta/ui/components";
 import { showToast } from "@vendetta/ui/toasts";
-import { findInReactTree } from "@vendetta/utils";
 
-type CopyDirection = "up" | "down";
+import {
+    clampCount,
+    collectMessages,
+    DEFAULT_MESSAGE_COUNT,
+    formatConversation,
+    isSnowflake,
+    MAX_MESSAGES,
+    normalizeSettings,
+    type ConversationContext,
+    type CopyDirection,
+    type CopyLayout,
+    type Message,
+    type Settings,
+} from "./conversation";
 
-type Settings = {
-    defaultMessageCount: number;
-    includeTimestamps: boolean;
-    includeAttachments: boolean;
-};
-
-const DEFAULT_SETTINGS: Settings = {
-    defaultMessageCount: 100,
-    includeTimestamps: true,
-    includeAttachments: true,
-};
-
-const MAX_MESSAGES = 2000;
-const FETCH_BATCH_SIZE = 100;
-const FETCH_SETTLE_ATTEMPTS = 20;
-const FETCH_SETTLE_DELAY_MS = 100;
-const TEXT_NORMAL = (semanticColors as any).TEXT_NORMAL ?? "#dbdee1";
-const TEXT_MUTED = (semanticColors as any).TEXT_MUTED ?? (semanticColors as any).TEXT_LOW_CONTRAST ?? "#949ba4";
-const unpatches: Array<() => void> = [];
-
+const SHEET_NAME = "MessageLongPressActionSheet";
 const ActionSheet = findByProps("openLazy", "hideActionSheet");
 const ChannelStore = findByStoreName("ChannelStore") ?? findByProps("getChannel", "getDMFromUserId");
-const MessageStore = findByStoreName("MessageStore") ?? findByProps("getMessage", "getMessages");
 const UserStore = findByStoreName("UserStore") ?? findByProps("getUser", "getCurrentUser");
-const GuildMemberStore = findByProps("getMember", "getNick");
-const GuildRoleStore = findByProps("getRole", "getRoles");
-const MessageActions = findByProps("fetchMessages", "jumpToMessage");
-const Clipboard = findByProps("setString", "getString") ?? (ReactNative as any).Clipboard;
-const actionSheetComponents = findByProps("ActionSheetRow");
+const GuildMemberStore = findByStoreName("GuildMemberStore") ?? findByProps("getMember", "getNick");
+const GuildRoleStore = findByStoreName("GuildRoleStore") ?? findByProps("getRole", "getRoles");
+const MessageStore = findByStoreName("MessageStore") ?? findByProps("getMessage", "getMessages");
+const ReferencedMessageStore = findByStoreName("ReferencedMessageStore");
+const { ActionSheetRow } = findByProps("ActionSheetRow") ?? {};
 
-function delay(ms: number) {
-    return new Promise<void>((resolve) => setTimeout(resolve, ms));
+const context: ConversationContext = {
+    getUser: id => UserStore?.getUser?.(id),
+    getChannel: id => ChannelStore?.getChannel?.(id),
+    getNickname: (guildId, id) => GuildMemberStore?.getMember?.(guildId, id)?.nick,
+    getRoleName: (guildId, id) => GuildRoleStore?.getRole?.(guildId, id)?.name
+        ?? GuildRoleStore?.getRoles?.(guildId)?.[id]?.name,
+    getReferencedMessage: (channelId, id) => ReferencedMessageStore?.getMessage?.(channelId, id)
+        ?? ReferencedMessageStore?.getMessageByReference?.({ channel_id: channelId, message_id: id }),
+    getMessage: (channelId, id) => MessageStore?.getMessage?.(channelId, id),
+};
+
+const colors = semanticColors ?? {};
+const styles = stylesheet.createThemedStyleSheet({
+    body: { width: "100%", gap: 10 },
+    fields: { gap: 10 },
+    choices: { flexDirection: "row", gap: 8 },
+    choice: { flex: 1, justifyContent: "center", padding: 10, minHeight: 44, borderWidth: 1, borderRadius: 8, borderColor: colors.BORDER_SUBTLE ?? "#777" },
+    selected: { borderColor: colors.TEXT_LINK ?? "#5865f2", backgroundColor: colors.BACKGROUND_MODIFIER_SELECTED ?? "#5865f233" },
+    label: { color: colors.TEXT_NORMAL ?? "#dbdee1", fontWeight: "600" },
+    optionText: { color: colors.TEXT_NORMAL ?? "#dbdee1", textAlign: "center" },
+    muted: { color: colors.TEXT_MUTED ?? colors.TEXT_LOW_CONTRAST ?? "#949ba4" },
+    error: { color: colors.TEXT_DANGER ?? "#f23f42" },
+    input: {
+        color: colors.TEXT_NORMAL ?? "#dbdee1",
+        backgroundColor: colors.INPUT_BACKGROUND ?? colors.BACKGROUND_SECONDARY ?? "#24262a",
+        borderRadius: 8,
+        minHeight: 44,
+        paddingHorizontal: 12,
+        paddingVertical: 8,
+    },
+    transcript: { textAlignVertical: "top", fontFamily: ReactNative.Platform.OS === "ios" ? "Menlo" : "monospace" },
+    settingsFields: { marginHorizontal: 16, marginTop: 8, marginBottom: 12 },
+});
+
+let stopPatch: (() => void) | undefined;
+let pluginSession = 0;
+let quickRequest = 0;
+
+function readSettings() {
+    return normalizeSettings(storage.settings ?? {});
 }
 
-function readSettings(): Settings {
-    const raw = storage.settings ?? {};
-    const count = Number(raw.defaultMessageCount);
+function updateSettings(patch: Partial<Settings>) {
+    const next = normalizeSettings({ ...readSettings(), ...patch });
+    storage.settings = next;
+    return next;
+}
+
+function usesCompactLayout(layout: CopyLayout) {
+    if (layout !== "discord") return layout === "compact";
+
+    const userSettings = findByProps("MessageDisplayCompact");
+    return userSettings?.MessageDisplayCompact?.getSetting?.() === true;
+}
+
+async function loadTranscript(
+    channelId: string,
+    count: number,
+    settings: Settings,
+    isCurrent: () => boolean,
+    anchor?: { message: Message; direction: CopyDirection },
+) {
+    let rest: ReturnType<typeof findByProps>;
+    const messages = await collectMessages(async query => {
+        if (!isCurrent()) return [];
+        rest ??= findByProps("getAPIBaseURL", "get") ?? findByProps("get", "post", "del", "patch");
+        if (typeof rest?.get !== "function") throw new Error("Discord message history is unavailable");
+
+        const response = await rest.get({ url: `/channels/${channelId}/messages`, query, retries: 2 });
+        if (response?.ok === false || !Array.isArray(response?.body)) {
+            throw new Error("Discord returned an invalid message history response");
+        }
+        return response.body;
+    }, count, anchor);
 
     return {
-        defaultMessageCount: Number.isFinite(count)
-            ? Math.max(1, Math.min(MAX_MESSAGES, Math.round(count)))
-            : DEFAULT_SETTINGS.defaultMessageCount,
-        includeTimestamps: raw.includeTimestamps !== false,
-        includeAttachments: raw.includeAttachments !== false,
+        count: messages.length,
+        text: isCurrent() ? formatConversation(messages, channelId, settings, usesCompactLayout(settings.layout), context) : "",
     };
 }
 
-function persistSettings(next: Settings) {
-    storage.settings = next;
-}
-
-function clampCount(value: string | number): number {
-    const count = Number(value);
-    if (!Number.isFinite(count)) return readSettings().defaultMessageCount;
-    return Math.max(1, Math.min(MAX_MESSAGES, Math.round(count)));
-}
-
-function snowflakeTimestamp(id?: string): number {
-    if (!id || !/^\d+$/.test(id)) return 0;
-
+async function copyText(text: string) {
     try {
-        return Number((BigInt(id) >> 22n) + 1420070400000n);
-    } catch {
-        const numeric = Number(id);
-        return Number.isFinite(numeric)
-            ? Math.floor(numeric / 4_194_304) + 1_420_070_400_000
-            : 0;
-    }
-}
-
-function compareSnowflakes(a?: string, b?: string): number {
-    if (!a || !b) return 0;
-
-    try {
-        const aa = BigInt(a);
-        const bb = BigInt(b);
-        return aa < bb ? -1 : aa > bb ? 1 : 0;
-    } catch {
-        return snowflakeTimestamp(a) - snowflakeTimestamp(b);
-    }
-}
-
-function messageTimestampMs(message: any): number {
-    const ts = message?.timestamp ?? message?.edited_timestamp;
-
-    if (ts instanceof Date) return ts.getTime();
-    if (typeof ts === "number" && Number.isFinite(ts)) return ts;
-
-    if (typeof ts === "string") {
-        const parsed = Date.parse(ts);
-        if (Number.isFinite(parsed)) return parsed;
-    }
-
-    return snowflakeTimestamp(message?.id);
-}
-
-function compareMessagesChronologically(a: any, b: any): number {
-    const timestampDelta = messageTimestampMs(a) - messageTimestampMs(b);
-    if (timestampDelta !== 0) return timestampDelta;
-    return compareSnowflakes(a?.id, b?.id);
-}
-
-function sortMessages(messages: any[]): any[] {
-    return [...messages].sort(compareMessagesChronologically);
-}
-
-function dedupeMessages(messages: any[]): any[] {
-    const byId = new Map<string, any>();
-
-    for (const message of messages) {
-        if (message?.id) byId.set(message.id, message);
-    }
-
-    return sortMessages([...byId.values()]);
-}
-
-function getAuthorName(message: any): string {
-    const author = message?.author;
-    if (!author) return "Unknown";
-
-    const user = UserStore?.getUser?.(author.id) ?? author;
-    const channel = ChannelStore?.getChannel?.(message.channel_id ?? message.channelId);
-    const guildId = channel?.guild_id ?? message.guild_id;
-    const member = guildId && GuildMemberStore?.getMember?.(guildId, author.id);
-
-    return (
-        member?.nick ??
-        user?.globalName ??
-        user?.global_name ??
-        user?.username ??
-        author?.globalName ??
-        author?.global_name ??
-        author?.username ??
-        "Unknown"
-    );
-}
-
-function getTimestampLabel(message: any): string {
-    const ms = messageTimestampMs(message);
-    if (!ms) return "";
-
-    try {
-        return new Date(ms).toLocaleString(undefined, {
-            hour: "numeric",
-            minute: "2-digit",
-        });
-    } catch {
-        return "";
-    }
-}
-
-function formatMentions(content: string, channelId: string): string {
-    const guildId = ChannelStore?.getChannel?.(channelId)?.guild_id;
-
-    return String(content ?? "")
-        .replace(/<@!?(\d+)>/g, (_match, id) => {
-            const user = UserStore?.getUser?.(id);
-            return user
-                ? `@${user.globalName ?? user.global_name ?? user.username}`
-                : `@${id}`;
-        })
-        .replace(/<#(\d+)>/g, (_match, id) => {
-            const channel = ChannelStore?.getChannel?.(id);
-            return channel?.name ? `#${channel.name}` : `#${id}`;
-        })
-        .replace(/<@&(\d+)>/g, (_match, id) => {
-            const role = guildId ? GuildRoleStore?.getRole?.(guildId, id) : null;
-            return role?.name ? `@${role.name}` : `@${id}`;
-        })
-        .replace(/<a?:([^:]+):\d+>/g, ":$1:");
-}
-
-function formatBody(message: any, channelId: string): string {
-    const settings = readSettings();
-    const parts = [formatMentions(message?.content ?? "", channelId).trim()];
-
-    if (settings.includeAttachments) {
-        for (const attachment of message?.attachments ?? []) {
-            const url = attachment?.url ?? attachment?.proxy_url;
-            if (url) parts.push(`[Attachment: ${url}]`);
-        }
-    }
-
-    return parts.filter(Boolean).join("\n");
-}
-
-function formatConversation(messages: any[], channelId: string): string {
-    const settings = readSettings();
-    const lines: string[] = [];
-    let lastAuthorId: string | undefined;
-    let lastMinute = -1;
-
-    for (const message of sortMessages(messages)) {
-        const authorId = message?.author?.id;
-        const minute = Math.floor(messageTimestampMs(message) / 60000);
-        const body = formatBody(message, channelId);
-
-        if (authorId !== lastAuthorId || minute !== lastMinute) {
-            const author = getAuthorName(message);
-            const time = getTimestampLabel(message);
-            lines.push(settings.includeTimestamps && time ? `${author} — ${time}` : author);
-            lastAuthorId = authorId;
-            lastMinute = minute;
-        }
-
-        if (body) lines.push(body);
-    }
-
-    return lines.join("\n").trim();
-}
-
-function getMessageCollection(channelId: string): any {
-    try {
-        return MessageStore?.getMessages?.(channelId);
-    } catch {
-        return undefined;
-    }
-}
-
-function getMessagesArray(channelId: string): any[] {
-    const messages = getMessageCollection(channelId);
-
-    try {
-        const array = messages?.toArray?.() ?? messages?._array ?? messages;
-        return Array.isArray(array) ? array : [];
-    } catch {
-        return [];
-    }
-}
-
-function looksLikeMessage(value: any): boolean {
-    return (
-        !!value &&
-        typeof value === "object" &&
-        typeof value.id === "string" &&
-        (typeof value.content === "string" || value.author)
-    );
-}
-
-function extractMessages(value: any, depth = 0): any[] {
-    if (depth > 5 || value == null) return [];
-
-    if (Array.isArray(value)) {
-        if (value.some(looksLikeMessage)) return value.filter(looksLikeMessage);
-
-        for (const item of value) {
-            const nested = extractMessages(item, depth + 1);
-            if (nested.length) return nested;
-        }
-
-        return [];
-    }
-
-    if (typeof value !== "object") return [];
-
-    for (const key of ["messages", "body", "data", "result"]) {
-        const nested = extractMessages(value[key], depth + 1);
-        if (nested.length) return nested;
-    }
-
-    return [];
-}
-
-function getStoreBatch(
-    channelId: string,
-    cursor: string,
-    direction: CopyDirection,
-    limit: number,
-): any[] {
-    const relevant = getMessagesArray(channelId).filter((message) => {
-        const cmp = compareSnowflakes(message?.id, cursor);
-        return direction === "up" ? cmp < 0 : cmp > 0;
-    });
-
-    return dedupeMessages(relevant)
-        .sort((a, b) =>
-            direction === "up"
-                ? compareSnowflakes(b?.id, a?.id)
-                : compareSnowflakes(a?.id, b?.id),
-        )
-        .slice(0, limit);
-}
-
-async function waitForStoreBatch(
-    channelId: string,
-    cursor: string,
-    direction: CopyDirection,
-    limit: number,
-    requestSettled = false,
-): Promise<any[]> {
-    let latest = getStoreBatch(channelId, cursor, direction, limit);
-    let sawLoadingMore = getMessageCollection(channelId)?.loadingMore === true;
-
-    for (let attempt = 0; attempt < FETCH_SETTLE_ATTEMPTS; attempt++) {
-        const collection = getMessageCollection(channelId);
-
-        if (collection?.loadingMore === true) sawLoadingMore = true;
-
-        if (requestSettled && collection?.loadingMore !== true) {
-            return latest;
-        }
-
-        if (
-            sawLoadingMore &&
-            collection?.loadingMore === false &&
-            attempt >= 4
-        ) {
-            return latest;
-        }
-
-        await delay(FETCH_SETTLE_DELAY_MS);
-        latest = getStoreBatch(channelId, cursor, direction, limit);
-    }
-
-    return latest;
-}
-
-async function fetchBatch(
-    channelId: string,
-    cursor: string,
-    direction: CopyDirection,
-    limit: number,
-): Promise<any[]> {
-    if (!MessageActions?.fetchMessages) {
-        throw new Error("Discord fetchMessages module is unavailable");
-    }
-
-    const cached = getStoreBatch(channelId, cursor, direction, limit);
-
-    const args: any = { channelId, limit };
-    args[direction === "up" ? "before" : "after"] = cursor;
-
-    let result = MessageActions.fetchMessages(args);
-    let requestSettled = false;
-
-    if (result && typeof result.then === "function") {
-        result = await result;
-        requestSettled = true;
-    }
-
-    const direct = extractMessages(result);
-    if (direct.length) {
-        return dedupeMessages([...cached, ...direct])
-            .filter((message) => {
-                const cmp = compareSnowflakes(message?.id, cursor);
-                return direction === "up" ? cmp < 0 : cmp > 0;
-            })
-            .sort((a, b) =>
-                direction === "up"
-                    ? compareSnowflakes(b?.id, a?.id)
-                    : compareSnowflakes(a?.id, b?.id),
-            )
-            .slice(0, limit);
-    }
-
-    return waitForStoreBatch(
-        channelId,
-        cursor,
-        direction,
-        limit,
-        requestSettled,
-    );
-}
-
-function getEdgeCursor(messages: any[], direction: CopyDirection): string | undefined {
-    if (!messages.length) return undefined;
-
-    let edge = messages[0];
-
-    for (const message of messages.slice(1)) {
-        const cmp = compareSnowflakes(message?.id, edge?.id);
-
-        if (
-            (direction === "up" && cmp < 0) ||
-            (direction === "down" && cmp > 0)
-        ) {
-            edge = message;
-        }
-    }
-
-    return edge?.id;
-}
-
-async function fetchConversation(
-    channelId: string,
-    anchorMessage: any,
-    direction: CopyDirection,
-    count: number,
-): Promise<any[]> {
-    const wanted = clampCount(count);
-    const collected = [anchorMessage];
-    let cursor = anchorMessage.id;
-
-    while (collected.length < wanted) {
-        const limit = Math.min(FETCH_BATCH_SIZE, wanted - collected.length);
-        const batch = await fetchBatch(channelId, cursor, direction, limit);
-        if (!batch.length) break;
-
-        const knownIds = new Set(collected.map((message) => message?.id).filter(Boolean));
-        const filtered = batch.filter(
-            (message) => message?.id && !knownIds.has(message.id),
-        );
-
-        if (!filtered.length) break;
-
-        collected.push(...filtered);
-
-        const nextCursor = getEdgeCursor(filtered, direction);
-        if (!nextCursor || nextCursor === cursor) break;
-        cursor = nextCursor;
-
-        if (batch.length < limit) break;
-    }
-
-    const result = dedupeMessages(collected);
-    return direction === "up"
-        ? result.slice(-wanted)
-        : result.slice(0, wanted);
-}
-
-function copyText(text: string, toast = "Copied conversation text") {
-    if (!text) return;
-
-    try {
-        Clipboard?.setString?.(text);
-        showToast(toast);
+        if (typeof clipboard?.setString !== "function") throw new Error("Clipboard is unavailable");
+        await clipboard.setString(text);
+        showToast("Copied conversation text");
     } catch (error) {
         console.error("[BetterChatCopy] clipboard failed", error);
-        showToast("BetterChatCopy: clipboard unavailable");
+        showToast("BetterChatCopy: couldn't copy to clipboard");
     }
 }
 
-function createActionSheetRow(
-    label: string,
-    subLabel: string,
-    onPress: () => void,
-) {
-    const ActionSheetRow = actionSheetComponents?.ActionSheetRow;
-    const icon = getAssetIDByName("ic_copy_24px") || getAssetIDByName("Copy");
-
-    if (ActionSheetRow) {
-        return (
-            <ActionSheetRow
-                label={label}
-                subLabel={subLabel}
-                icon={<ActionSheetRow.Icon source={icon} />}
-                onPress={onPress}
-            />
-        );
-    }
-
+function Choices<T extends string>({
+    options, value, onChange, disabled,
+}: {
+    options: ReadonlyArray<{ value: T; label: string }>;
+    value: T;
+    onChange: (value: T) => void;
+    disabled?: boolean;
+}) {
     return (
-        <Forms.FormRow
-            label={label}
-            subLabel={subLabel}
-            leading={<Forms.FormRow.Icon source={icon} />}
-            onPress={onPress}
-        />
+        <ReactNative.View style={styles.choices}>
+            {options.map(option => (
+                <ReactNative.Pressable
+                    key={option.value}
+                    accessibilityRole="radio"
+                    accessibilityState={{ checked: value === option.value, disabled: Boolean(disabled) }}
+                    disabled={disabled}
+                    onPress={() => onChange(option.value)}
+                    style={[styles.choice, value === option.value && styles.selected]}
+                >
+                    <ReactNative.Text style={styles.optionText}>{option.label}</ReactNative.Text>
+                </ReactNative.Pressable>
+            ))}
+        </ReactNative.View>
     );
 }
 
-function CopyWindow({ message }: { message: any }) {
-    const settings = readSettings();
-    const [count, setCount] = React.useState(String(settings.defaultMessageCount));
+const directions = [
+    { value: "up", label: "Up" },
+    { value: "down", label: "Down" },
+] as const;
+
+const layouts = [
+    { value: "discord", label: "Discord" },
+    { value: "cozy", label: "Cozy" },
+    { value: "compact", label: "Compact" },
+] as const;
+
+function CopyWindow({ message, channelId }: { message: Message; channelId: string }) {
+    const [count, setCount] = React.useState(() => String(readSettings().defaultMessageCount));
     const [direction, setDirection] = React.useState<CopyDirection>("up");
     const [text, setText] = React.useState("");
     const [loading, setLoading] = React.useState(false);
+    const [status, setStatus] = React.useState("");
+    const [failed, setFailed] = React.useState(false);
+    const pending = React.useRef(false);
+    const mounted = React.useRef(true);
+    const session = React.useRef(pluginSession).current;
+    const { height } = ReactNative.useWindowDimensions();
 
-    const load = async () => {
-        if (loading) return;
+    React.useEffect(() => {
+        mounted.current = true;
+        return () => { mounted.current = false; };
+    }, []);
 
+    async function load() {
+        if (pending.current) return;
+        const settings = readSettings();
+        const wanted = clampCount(count, settings.defaultMessageCount);
+        const isCurrent = () => mounted.current && session === pluginSession;
+        if (!isCurrent()) return;
+
+        pending.current = true;
+        ReactNative.Keyboard.dismiss();
+        setCount(String(wanted));
         setLoading(true);
-
+        setStatus("");
+        setFailed(false);
         try {
-            const channelId = message.channel_id ?? message.channelId;
-            const messages = await fetchConversation(
-                channelId,
-                message,
-                direction,
-                clampCount(count),
-            );
-            setText(formatConversation(messages, channelId));
+            const result = await loadTranscript(channelId, wanted, settings, isCurrent, { message, direction });
+            if (!isCurrent()) return;
+            setText(result.text);
+            const label = result.count === 1 ? "message" : "messages";
+            setStatus(`${result.count} ${label} loaded`);
         } catch (error) {
+            if (!isCurrent()) return;
             console.error("[BetterChatCopy] fetch failed", error);
-            showToast("BetterChatCopy: failed to load messages");
+            setStatus("Couldn't load messages. Try again.");
+            setFailed(true);
         } finally {
-            setLoading(false);
+            pending.current = false;
+            if (isCurrent()) setLoading(false);
         }
-    };
-
-    const copy = () => {
-        if (loading) {
-            showToast("BetterChatCopy: wait for loading to finish");
-            return;
-        }
-
-        if (!text.trim()) {
-            showToast("BetterChatCopy: load messages first");
-            return;
-        }
-
-        copyText(text);
-    };
+    }
 
     return (
-        <ReactNative.View
-            style={{ alignSelf: "stretch", width: "100%", gap: 10 }}
-        >
-            <Forms.FormSection title="Messages">
+        <ReactNative.View style={styles.body}>
+            <ReactNative.ScrollView
+                contentContainerStyle={styles.fields}
+                style={{ maxHeight: Math.floor(height * 0.55) }}
+                keyboardShouldPersistTaps="handled"
+            >
+                <ReactNative.Text style={styles.label}>Message count (1–{MAX_MESSAGES})</ReactNative.Text>
                 <ReactNative.TextInput
+                    accessibilityLabel="Message count"
                     value={count}
                     onChangeText={setCount}
                     keyboardType="number-pad"
-                    placeholder="100"
-                    placeholderTextColor={TEXT_MUTED}
-                    style={{
-                        minHeight: 44,
-                        paddingHorizontal: 12,
-                        borderRadius: 8,
-                        color: TEXT_NORMAL,
-                    }}
+                    editable={!loading}
+                    style={styles.input}
                 />
-            </Forms.FormSection>
-
-            <Forms.FormSection title="Direction">
-                <Forms.FormRow
-                    label="Up from selected message"
-                    subLabel={direction === "up" ? "Selected" : undefined}
-                    onPress={() => setDirection("up")}
+                <ReactNative.Text style={styles.label}>Direction from selected message</ReactNative.Text>
+                <Choices<CopyDirection> options={directions} value={direction} onChange={setDirection} disabled={loading} />
+                <ReactNative.Button title={loading ? "Loading…" : "Load messages"} onPress={load} disabled={loading} />
+                {status ? (
+                    <ReactNative.Text accessibilityLiveRegion="polite" style={failed ? styles.error : styles.muted}>
+                        {status}
+                    </ReactNative.Text>
+                ) : null}
+                <ReactNative.Text style={styles.label}>Transcript</ReactNative.Text>
+                <ReactNative.TextInput
+                    accessibilityLabel="Transcript"
+                    value={text}
+                    onChangeText={setText}
+                    multiline
+                    editable={!loading}
+                    placeholder="Load messages to preview and edit."
+                    placeholderTextColor={styles.muted.color}
+                    style={[styles.input, styles.transcript, { height: Math.max(120, Math.floor(height * 0.3)) }]}
                 />
-                <Forms.FormRow
-                    label="Down from selected message"
-                    subLabel={direction === "down" ? "Selected" : undefined}
-                    onPress={() => setDirection("down")}
-                />
-            </Forms.FormSection>
-
-            <Forms.FormRow
-                label={loading ? "Loading…" : "Load messages"}
-                subLabel={`Up to ${MAX_MESSAGES} messages`}
-                onPress={loading ? undefined : load}
-            />
-
-            <Forms.FormRow
-                label="Copy"
-                subLabel={
-                    loading
-                        ? "Wait for loading to finish"
-                        : text
-                          ? "Copy the current edited transcript"
-                          : "Load messages first"
-                }
-                onPress={!loading && text ? copy : undefined}
-            />
-
-            <ReactNative.TextInput
-                value={text}
-                onChangeText={setText}
-                multiline
-                textAlignVertical="top"
-                placeholder="Load messages to preview and edit the copied text."
-                placeholderTextColor={TEXT_MUTED}
-                style={{
-                    minHeight: 260,
-                    maxHeight: 420,
-                    padding: 12,
-                    borderRadius: 8,
-                    color: TEXT_NORMAL,
-                }}
+            </ReactNative.ScrollView>
+            <ReactNative.Button
+                title="Copy All"
+                onPress={() => void copyText(text)}
+                disabled={loading || !text.trim()}
             />
         </ReactNative.View>
     );
 }
 
-function openCopyWindow(message: any) {
-    ActionSheet?.hideActionSheet?.();
-
+function openCopyWindow(message: Message, channelId: string) {
     showConfirmationAlert({
         title: "Copy Nearby Messages",
-        content: <CopyWindow message={message} />,
+        content: React.createElement(ErrorBoundary, { children: React.createElement(CopyWindow, { message, channelId }) }),
         confirmText: "Close",
         onConfirm: () => {},
-        isDismissable: true,
     });
 }
 
-async function quickCopy(message: any, direction: CopyDirection) {
+async function quickCopy(channelId: string, anchor?: { message: Message; direction: CopyDirection }) {
     const settings = readSettings();
-    const channelId = message.channel_id ?? message.channelId;
-
-    ActionSheet?.hideActionSheet?.();
-    showToast(`Loading ${settings.defaultMessageCount} messages…`);
+    const session = pluginSession;
+    const request = ++quickRequest;
+    const isCurrent = () => session === pluginSession && request === quickRequest;
+    showToast("Loading messages…");
 
     try {
-        const messages = await fetchConversation(
-            channelId,
-            message,
-            direction,
-            settings.defaultMessageCount,
-        );
-        copyText(formatConversation(messages, channelId));
+        const result = await loadTranscript(channelId, settings.defaultMessageCount, settings, isCurrent, anchor);
+        if (!isCurrent()) return;
+        if (result.text) await copyText(result.text);
+        else showToast("No messages available to copy");
     } catch (error) {
+        if (!isCurrent()) return;
         console.error("[BetterChatCopy] quick copy failed", error);
-        showToast("BetterChatCopy: failed to load messages");
+        showToast("BetterChatCopy: couldn't load messages");
     }
 }
 
-function isActionSheetRowLike(row: any): boolean {
-    const props = row?.props;
-    if (!props) return false;
+function createRows(message: Message, channelId: string) {
+    const count = readSettings().defaultMessageCount;
+    const entries = [
+        { id: "preview", label: "Copy Nearby Messages…", action: () => openCopyWindow(message, channelId) },
+        { id: "up", label: `Copy Up ${count}`, action: () => void quickCopy(channelId, { message, direction: "up" }) },
+        { id: "down", label: `Copy Down ${count}`, action: () => void quickCopy(channelId, { message, direction: "down" }) },
+        { id: "latest", label: `Copy Latest ${count} in Channel`, action: () => void quickCopy(channelId) },
+    ];
+    const CopyIcon = findByProps("CopyIcon")?.CopyIcon;
+    const asset = getAssetIDByName("ic_copy_24px") || getAssetIDByName("Copy");
 
-    const ActionSheetRow = actionSheetComponents?.ActionSheetRow;
-    if (ActionSheetRow && row?.type === ActionSheetRow) return true;
+    return entries.map(({ id, label, action }) => {
+        const key = `better-chat-copy-${id}`;
+        const onPress = () => {
+            ActionSheet.hideActionSheet?.(SHEET_NAME);
+            action();
+        };
 
-    return (
-        typeof props.label === "string" &&
-        typeof props.onPress === "function"
-    );
+        if (ActionSheetRow) {
+            const Icon = ActionSheetRow.Icon;
+            const icon = Icon && (CopyIcon ? <Icon IconComponent={CopyIcon} /> : asset ? <Icon source={asset} /> : undefined);
+            return <ActionSheetRow key={key} label={label} icon={icon} onPress={onPress} />;
+        }
+
+        const leading = asset ? <Forms.FormRow.Icon source={asset} /> : undefined;
+        return <Forms.FormRow key={key} label={label} leading={leading} onPress={onPress} />;
+    });
 }
 
-function findActionRows(comp: any): any[] | undefined {
-    const rows = findInReactTree(
-        comp,
-        (node) =>
-            Array.isArray(node) &&
-            node.some((row: any) => isActionSheetRowLike(row)),
-    );
+type ReactNode = Parameters<typeof React.Children.toArray>[0];
+type ReactElement<Props = any> = ReturnType<typeof React.cloneElement<Props>>;
+type SheetProps = { children?: ReactNode; label?: unknown; onPress?: unknown };
 
-    return Array.isArray(rows) ? rows : undefined;
+function isElement(node: ReactNode): node is ReactElement<SheetProps> {
+    return React.isValidElement(node);
 }
 
-function patchMessageActionSheet() {
-    if (!ActionSheet?.openLazy) return;
+function appendRows(tree: ReactNode, rows: ReactElement[]): ReactNode {
+    let inserted = false;
+    const Group = ActionSheetRow?.Group;
 
-    unpatches.push(
-        before("openLazy", ActionSheet, ([component, args, actionMessage]) => {
-            const message = actionMessage?.message;
-            const channelId = message?.channel_id ?? message?.channelId;
-
-            if (
-                args !== "MessageLongPressActionSheet" ||
-                !message?.id ||
-                !channelId
-            ) {
-                return;
+    function visit(node: ReactNode): ReactNode {
+        if (inserted) return node;
+        if (Array.isArray(node)) {
+            if (Group && node.some(child => isElement(child) && child.type === Group)) {
+                inserted = true;
+                return [...node, <Group key="better-chat-copy" hasIcons>{rows}</Group>];
             }
+            if (node.some(child => isElement(child) && (
+                (ActionSheetRow && child.type === ActionSheetRow) ||
+                (typeof child.props.label === "string" && typeof child.props.onPress === "function")
+            ))) {
+                inserted = true;
+                return [...node, ...rows];
+            }
+            const children = node.map(visit);
+            return inserted ? children : node;
+        }
+        if (!isElement(node)) return node;
 
-            component
-                .then((instance: any) => {
-                    let unpatch: (() => void) | undefined;
+        const children = visit(node.props.children);
+        return inserted ? React.cloneElement(node, { children }) : node;
+    }
 
-                    unpatch = after("default", instance, (_, comp) => {
-                        try {
-                            React.useEffect(() => () => unpatch?.(), []);
+    return visit(tree);
+}
 
-                            const rows = findActionRows(comp);
-                            if (!rows) return comp;
+function patchMessageActionSheet(session: number) {
+    if (typeof ActionSheet?.openLazy !== "function") return;
 
-                            if (
-                                rows.some(
-                                    (row: any) =>
-                                        row?.props?.betterChatCopyMarker,
-                                )
-                            ) {
-                                return comp;
-                            }
+    return before("openLazy", ActionSheet, args => {
+        const [sheet, name, props] = args;
+        const message: Message | undefined = props?.message;
+        const channelId = message?.channel_id ?? message?.channelId ?? props?.channel?.id;
+        if (name !== SHEET_NAME || typeof sheet?.then !== "function" || !message || !isSnowflake(message.id) || !isSnowflake(channelId)) return;
 
-                            const count = readSettings().defaultMessageCount;
-                            const root = createActionSheetRow(
-                                "Copy Nearby Messages",
-                                `Copy up/down from this message (default ${count})`,
-                                () => openCopyWindow(message),
-                            );
-                            root.props.betterChatCopyMarker = true;
-
-                            let position = rows.length;
-                            for (let index = rows.length - 1; index >= 0; index--) {
-                                if (isActionSheetRowLike(rows[index])) {
-                                    position = index + 1;
-                                    break;
-                                }
-                            }
-
-                            rows.splice(
-                                position,
-                                0,
-                                root,
-                                createActionSheetRow(
-                                    `Copy Up ${count}`,
-                                    "Includes selected message",
-                                    () => void quickCopy(message, "up"),
-                                ),
-                                createActionSheetRow(
-                                    `Copy Down ${count}`,
-                                    "Includes selected message",
-                                    () => void quickCopy(message, "down"),
-                                ),
-                            );
-
-                            return comp;
-                        } catch (error) {
-                            console.error(
-                                "[BetterChatCopy] action sheet render failed",
-                                error,
-                            );
-                            return comp;
-                        }
-                    });
-                })
-                .catch((error: unknown) => {
-                    console.error(
-                        "[BetterChatCopy] action sheet load failed",
-                        error,
-                    );
-                });
-        }),
-    );
+        // Wrap this particular sheet instead of patching the shared component export for every message.
+        args[0] = sheet.then((module: { default: (props: unknown) => ReactNode }) => {
+            const Original = module?.default;
+            if (session !== pluginSession || typeof Original !== "function") return module;
+            return {
+                ...module,
+                default: function BetterChatCopySheet(sheetProps: unknown) {
+                    const tree = Original(sheetProps);
+                    if (session !== pluginSession) return tree;
+                    try {
+                        return appendRows(tree, createRows(message, channelId));
+                    } catch (error) {
+                        console.error("[BetterChatCopy] action sheet render failed", error);
+                        return tree;
+                    }
+                },
+            };
+        });
+    });
 }
 
 function SettingsScreen() {
     const [settings, setSettings] = React.useState(readSettings);
+    const [count, setCount] = React.useState(String(settings.defaultMessageCount));
 
-    const update = (patch: Partial<Settings>) => {
-        const next = { ...settings, ...patch };
-        next.defaultMessageCount = clampCount(next.defaultMessageCount);
-        persistSettings(next);
-        setSettings(next);
-    };
+    const update = (patch: Partial<Settings>) => setSettings(updateSettings(patch));
 
     return (
-        <ReactNative.ScrollView>
+        <ReactNative.ScrollView keyboardShouldPersistTaps="handled">
             <Forms.FormSection title="BetterChatCopy">
-                <Forms.FormRow
-                    label="Default message count"
-                    subLabel={`${settings.defaultMessageCount} messages (1–${MAX_MESSAGES})`}
-                />
-                <ReactNative.TextInput
-                    value={String(settings.defaultMessageCount)}
-                    onChangeText={(value) =>
-                        update({ defaultMessageCount: clampCount(value) })
-                    }
-                    keyboardType="number-pad"
-                    placeholderTextColor={TEXT_MUTED}
-                    style={{
-                        minHeight: 44,
-                        marginHorizontal: 16,
-                        paddingHorizontal: 12,
-                        borderRadius: 8,
-                        color: TEXT_NORMAL,
-                    }}
-                />
+                <ReactNative.View style={[styles.fields, styles.settingsFields]}>
+                    <ReactNative.Text style={styles.label}>Default message count (1–{MAX_MESSAGES})</ReactNative.Text>
+                    <ReactNative.TextInput
+                        accessibilityLabel="Default message count"
+                        value={count}
+                        onChangeText={value => {
+                            setCount(value);
+                            if (value.trim()) {
+                                update({ defaultMessageCount: clampCount(value, readSettings().defaultMessageCount) });
+                            }
+                        }}
+                        onEndEditing={() => setCount(String(readSettings().defaultMessageCount))}
+                        placeholder={String(DEFAULT_MESSAGE_COUNT)}
+                        placeholderTextColor={styles.muted.color}
+                        keyboardType="number-pad"
+                        style={styles.input}
+                    />
+                    <ReactNative.Text style={styles.label}>Transcript layout</ReactNative.Text>
+                    <Choices options={layouts} value={settings.layout} onChange={layout => update({ layout })} />
+                </ReactNative.View>
                 <Forms.FormSwitchRow
                     label="Include timestamps"
                     value={settings.includeTimestamps}
-                    onValueChange={(value) =>
-                        update({ includeTimestamps: value })
-                    }
+                    onValueChange={includeTimestamps => update({ includeTimestamps })}
                 />
                 <Forms.FormSwitchRow
-                    label="Include attachments"
-                    subLabel="Adds attachment URLs to copied conversation text"
+                    label="Include reply quotes"
+                    value={settings.includeReplies}
+                    onValueChange={includeReplies => update({ includeReplies })}
+                />
+                <Forms.FormSwitchRow
+                    label="Include attachment links"
                     value={settings.includeAttachments}
-                    onValueChange={(value) =>
-                        update({ includeAttachments: value })
-                    }
+                    onValueChange={includeAttachments => update({ includeAttachments })}
                 />
             </Forms.FormSection>
         </ReactNative.ScrollView>
@@ -784,16 +430,14 @@ function SettingsScreen() {
 
 export default {
     onLoad() {
-        persistSettings(readSettings());
-        patchMessageActionSheet();
+        stopPatch?.();
+        stopPatch = patchMessageActionSheet(++pluginSession);
     },
 
     onUnload() {
-        while (unpatches.length) {
-            try {
-                unpatches.pop()?.();
-            } catch {}
-        }
+        pluginSession++;
+        stopPatch?.();
+        stopPatch = undefined;
     },
 
     settings: SettingsScreen,
