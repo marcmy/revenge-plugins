@@ -182,8 +182,9 @@ function formatReply(
 
     const timestamp = settings.includeTimestamps ? ` — ${formatTime(messageTimestamp(target))}` : "";
     const body = formatBody(target, referenceChannel, settings, context) || "[No text content]";
-    const quote = body.split("\n").map(line => `> ${line}`).join("\n");
-    return `↳ Replying to ${authorName(target, referenceChannel, context)}${timestamp}:\n${quote}`;
+    const quote = body.split(/\r\n?|\n/).map(line => `> ${line}`).join("\n");
+    // Together with the transcript's line separator, this blank line ends the Markdown quote.
+    return `↳ Replying to ${authorName(target, referenceChannel, context)}${timestamp}:\n${quote}\n`;
 }
 
 export function formatConversation(
@@ -224,7 +225,7 @@ export function formatConversation(
         previousWasReply = Boolean(reply);
     }
 
-    return lines.join("\n");
+    return lines.join("\n").trimEnd();
 }
 
 type MessageQuery = { limit: number; before?: string; after?: string };
