@@ -16,7 +16,7 @@
   },
   "devDependencies": {
     "@rollup/plugin-commonjs": "^29.1.0",
-    "@rollup/plugin-node-resolve": "^16.0.3",
+    "@rollup/plugin-node-resolve": "^16.1.0",
     "@rollup/plugin-url": "latest",
     "@swc/core": "^1.16.30",
     "esbuild": "^0.28.2",
