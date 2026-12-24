@@ -21,7 +21,6 @@
     "@swc/core": "^1.16.31",
     "esbuild": "^0.28.2",
     "rollup": "^5.0.2",
-    "rollup-plugin-esbuild": "^6.2.1",
     "vendetta-types": "latest"
   },
   "pnpm": {

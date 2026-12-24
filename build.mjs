@@ -4,16 +4,18 @@ import { createHash } from "crypto";
 
 import { rollup } from "rollup";
 import url from "@rollup/plugin-url";
-import esbuild from "rollup-plugin-esbuild";
+import { transform as esbuildTransform } from "esbuild";
 import commonjs from "@rollup/plugin-commonjs";
 import nodeResolve from "@rollup/plugin-node-resolve";
 import swc from "@swc/core";
 
 const extensions = [".js", ".jsx", ".mjs", ".ts", ".tsx", ".cts", ".mts"];
+const esbuildLoaders = { ".js": "js", ".jsx": "jsx", ".ts": "ts", ".tsx": "tsx" };
+const tsconfigRaw = JSON.parse(await readFile(new URL("./tsconfig.json", import.meta.url), "utf8"));
 
 /** @type {import("rollup").InputPluginOption} */
 const plugins = [
-    nodeResolve(),
+    nodeResolve({ extensions: [".mjs", ".js", ".json", ".node", ".jsx", ".ts", ".tsx"] }),
     commonjs(),
     url({
         include: ["**/*.svg", "**/*.png", "**/*.jpg", "**/*.gif"],
@@ -50,7 +52,35 @@ const plugins = [
             return result.code;
         },
     },
-    esbuild({ minify: true }),
+    // Use esbuild directly so the build does not depend on a Rollup-major-specific wrapper.
+    {
+        name: "esbuild",
+        async transform(code, id) {
+            const loader = esbuildLoaders[extname(id)];
+            if (!loader || /[\\/]node_modules[\\/]/.test(id)) return null;
+
+            const result = await esbuildTransform(code, {
+                loader,
+                target: "es2020",
+                minify: true,
+                sourcemap: true,
+                sourcefile: id,
+                tsconfigRaw,
+            });
+            for (const warning of result.warnings) this.warn(warning.text);
+            return { code: result.code, map: result.map };
+        },
+        async renderChunk(code, chunk) {
+            const result = await esbuildTransform(code, {
+                loader: "js",
+                minify: true,
+                sourcemap: true,
+                sourcefile: chunk.fileName,
+            });
+            for (const warning of result.warnings) this.warn(warning.text);
+            return { code: result.code, map: result.map };
+        },
+    },
 ];
 
 for (const plugin of await readdir("./plugins")) {
