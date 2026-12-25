@@ -20,7 +20,7 @@
     "@rollup/plugin-url": "latest",
     "@swc/core": "^1.16.31",
     "esbuild": "^0.28.2",
-    "rollup": "^5.0.2",
+    "rollup": "^5.0.4",
     "vendetta-types": "latest"
   },
   "pnpm": {
